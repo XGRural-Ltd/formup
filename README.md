@@ -81,3 +81,44 @@ indica somente que a sequência parece ser deadlift; a variação e a qualidade
 da técnica vêm das regras geométricas. A classificação de variações deve ser
 validada com vídeos rotulados por especialistas antes de ser usada como
 avaliação esportiva.
+
+## Aplicativo Android (Flutter)
+
+O diretório [`flutter_app/`](flutter_app/) contém o app para Android. Ele usa a
+câmera em tempo real, detecta poses no aparelho, aguarda uma sequência de 25
+quadros e executa o mesmo classificador GRU exportado para TensorFlow Lite.
+Mostra se o movimento é deadlift, a confiança, a variação estimada, as
+repetições e o feedback geométrico de postura. O vídeo não é gravado nem enviado
+para um servidor.
+
+### Executar
+
+Requisitos de desenvolvimento: Flutter 3.29 ou superior, Android SDK e um
+aparelho Android 8.0 (API 26) ou superior com câmera.
+
+```bash
+cd flutter_app
+flutter pub get
+flutter run
+```
+
+Enquadre o corpo inteiro, de preferência de lado, e conceda a permissão de
+câmera quando solicitada. A primeira classificação aparece depois de o app
+capturar 25 quadros.
+
+### Frameworks, bibliotecas e dependências
+
+- **Flutter / Dart**: interface e ciclo de vida do aplicativo.
+- **camera**: acesso ao fluxo de imagens da câmera Android.
+- **google_mlkit_pose_detection**: estimativa de pose no próprio aparelho via
+  Google ML Kit; os quadros YUV da câmera são convertidos para NV21, formato
+  aceito pelo plugin Flutter do ML Kit.
+- **tflite_flutter**: inferência local com o modelo GRU `.tflite`.
+- **TensorFlow 2.19, scikit-learn e joblib**: dependências Python já usadas para
+  exportar o classificador e o `StandardScaler` para os assets do app.
+- **Armazenamento de dados**: nenhum banco de dados ou backend é necessário;
+  pesos e parâmetros do scaler são incluídos nos assets locais.
+
+Para recriar os assets do modelo após treinar um novo classificador, na raiz do
+repositório execute `python export_tflite_model.py`. O script valida a paridade
+entre o modelo Keras, a expansão das 25 etapas GRU e o modelo TensorFlow Lite.
