@@ -1,4 +1,6 @@
-organized_dataset/
+organized_dataset/**
+!organized_dataset/**/
+!organized_dataset/**/*.gitkeep
 .env
 dataset/
 .venv/

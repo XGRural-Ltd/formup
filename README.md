@@ -87,8 +87,11 @@ mesma cadência. O pipeline também aplica a suavização exponencial usada no
 runtime e limiares de detecção de pose de 0,7. Janelas que atravessam quadros
 ausentes são descartadas em vez de serem tratadas como sequências contíguas.
 
-As pastas abaixo já são criadas no workspace. Coloque **somente vídeos** nas
-pastas de classe; não crie nem edite CSVs manualmente. A organização esperada é:
+As pastas de `train`, `val` e `test`, com espaços reservados para `deadlift` e
+`squat`, são mantidas no Git por arquivos `.gitkeep`. Os vídeos continuam
+ignorados; cada pessoa adiciona suas gravações localmente. Coloque **somente
+vídeos** nas pastas de classe e não crie nem edite CSVs manualmente. A
+organização esperada é:
 
 ```text
 organized_dataset/
@@ -117,7 +120,7 @@ use pastas com o nome real da atividade, como `squat`, `bench press` ou
 `Walking`; o treino as agrupa automaticamente em `other`. Não é necessário
 manter as 12 classes antigas. Os arquivos aceitos são `.mp4`, `.avi`, `.mov` e
 `.mkv`; ponha os vídeos diretamente dentro da pasta da classe, sem subpastas
-adicionais.
+adicionais. Esses vídeos não são enviados pelo Git.
 
 Separe gravações diferentes entre `train`, `val` e `test`: nunca copie o mesmo
 vídeo (ou trechos dele) para mais de um conjunto. Para cada split, inclua
