@@ -5,6 +5,7 @@ import random
 base_path = "organized_dataset"
 
 target_val_count = 15
+rng = random.Random(42)
 try:
     val_base_path = os.path.join(base_path, "val")
     exercise_folders = [d for d in os.listdir(val_base_path) if os.path.isdir(os.path.join(val_base_path, d))]
@@ -22,7 +23,9 @@ for exercise_folder in exercise_folders:
         print(f"Warning: Corresponding train path does not exist for '{exercise_folder}'. Skipping.")
         continue
 
-    all_val_videos = [f for f in os.listdir(val_path) if os.path.isfile(os.path.join(val_path, f))]
+    all_val_videos = sorted(
+        f for f in os.listdir(val_path) if os.path.isfile(os.path.join(val_path, f))
+    )
     current_val_count = len(all_val_videos)
 
     print(f"Found {current_val_count} videos in the validation folder for '{exercise_folder}'.")
@@ -33,7 +36,7 @@ for exercise_folder in exercise_folders:
         num_to_move = current_val_count - target_val_count
         print(f"Need to move {num_to_move} videos to the training folder.")
 
-        videos_to_move = random.sample(all_val_videos, num_to_move)
+        videos_to_move = rng.sample(all_val_videos, num_to_move)
 
         for video_filename in videos_to_move:
             source_file = os.path.join(val_path, video_filename)

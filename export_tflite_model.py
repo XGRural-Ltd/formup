@@ -1,6 +1,7 @@
 """Export the trained FormUp GRU model and scaler for the Flutter app."""
 
 import json
+import argparse
 from pathlib import Path
 
 import joblib
@@ -13,7 +14,6 @@ from tensorflow.keras.models import load_model
 
 
 ROOT = Path(__file__).parent
-MODEL_DIRECTORY = ROOT / "files" / "GRU_model_7"
 ASSET_DIRECTORY = ROOT / "flutter_app" / "assets" / "models"
 SEQUENCE_LENGTH = 25
 FEATURE_COUNT = 21
@@ -79,9 +79,9 @@ class UnrolledGru(tf.Module):
         return output
 
 
-def main():
+def main(model_directory: Path, model_name: str):
     ASSET_DIRECTORY.mkdir(parents=True, exist_ok=True)
-    model = load_model(MODEL_DIRECTORY / "GRU_model_7.h5", compile=False)
+    model = load_model(model_directory / model_name, compile=False)
     exporter = UnrolledGru(model)
     concrete_function = exporter.__call__.get_concrete_function()
 
@@ -107,14 +107,23 @@ def main():
     tflite_output = interpreter.get_tensor(output_details["index"])
     np.testing.assert_allclose(tflite_output, expected, rtol=1e-4, atol=1e-5)
 
-    scaler = joblib.load(MODEL_DIRECTORY / "real_time_scaler.pkl")
+    scaler = joblib.load(model_directory / "real_time_scaler.pkl")
     labels = json.loads(
-        (MODEL_DIRECTORY / "encoded_labels.json").read_text(encoding="utf-8")
+        (model_directory / "encoded_labels.json").read_text(encoding="utf-8")
+    )
+    threshold_path = model_directory / "confidence_threshold.json"
+    confidence_threshold = (
+        json.loads(threshold_path.read_text(encoding="utf-8"))[
+            "confidence_threshold"
+        ]
+        if threshold_path.exists()
+        else 0.7
     )
     metadata = {
         "mean": scaler.mean_.tolist(),
         "scale": scaler.scale_.tolist(),
         "labels": labels,
+        "confidence_threshold": float(confidence_threshold),
     }
     (ASSET_DIRECTORY / "classifier_metadata.json").write_text(
         json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -126,4 +135,12 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--model-dir",
+        type=Path,
+        default=ROOT / "files" / "GRU_model_7",
+    )
+    parser.add_argument("--model-name", default="GRU_model_7.h5")
+    arguments = parser.parse_args()
+    main(arguments.model_dir, arguments.model_name)

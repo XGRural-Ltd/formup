@@ -7,7 +7,7 @@ import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 import 'package:tflite_flutter/tflite_flutter.dart';
 
 const int _sequenceLength = 25;
-const double _confidenceThreshold = 0.7;
+const Duration _frameSampleInterval = Duration(milliseconds: 167);
 const List<String> _featureNames = [
   'left_elbow_angle',
   'right_elbow_angle',
@@ -55,17 +55,25 @@ class FormUpResult {
 }
 
 class FormUpAnalyzer {
-  FormUpAnalyzer._(this._interpreter, this._mean, this._scale, this._labels);
+  FormUpAnalyzer._(
+    this._interpreter,
+    this._mean,
+    this._scale,
+    this._labels,
+    this._confidenceThreshold,
+  );
 
   final Interpreter _interpreter;
   final List<double> _mean;
   final List<double> _scale;
   final Map<int, String> _labels;
+  final double _confidenceThreshold;
   final Queue<List<double>> _frames = Queue<List<double>>();
   Map<PoseLandmarkType, _Point>? _stablePoints;
   DeadliftPhase _phase = DeadliftPhase.ready;
   int _repetitions = 0;
   DeadliftVariant _variant = DeadliftVariant.conventional;
+  DateTime? _lastFrameSample;
   DateTime? _lastPrediction;
 
   static Future<FormUpAnalyzer> load() async {
@@ -92,10 +100,18 @@ class FormUpAnalyzer {
       (metadata['labels'] as Map<String, dynamic>).map(
         (key, value) => MapEntry(int.parse(key), value as String),
       ),
+      (metadata['confidence_threshold'] as num?)?.toDouble() ?? 0.7,
     );
   }
 
   FormUpResult? addPose(Pose pose, double width, double height) {
+    final now = DateTime.now();
+    if (_lastFrameSample != null &&
+        now.difference(_lastFrameSample!) < _frameSampleInterval) {
+      return null;
+    }
+    _lastFrameSample = now;
+
     final points = _landmarksFromPose(pose, width, height);
     if (points == null) {
       resetSequence();
@@ -109,7 +125,6 @@ class FormUpAnalyzer {
       _frames.removeFirst();
     }
 
-    final now = DateTime.now();
     if (_frames.length < _sequenceLength ||
         (_lastPrediction != null &&
             now.difference(_lastPrediction!) <
@@ -162,6 +177,7 @@ class FormUpAnalyzer {
     _frames.clear();
     _stablePoints = null;
     _phase = DeadliftPhase.ready;
+    _lastFrameSample = null;
     _lastPrediction = null;
   }
 

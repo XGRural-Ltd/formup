@@ -17,14 +17,19 @@ def create_dirs(dest_dataset, classes, split_counts):
 
 
 def split_and_copy(src_dataset, dest_dataset, classes, split_counts):
+    rng = random.Random(42)
     for cls in classes:
         src_folder = os.path.join(src_dataset, cls)
         if not os.path.exists(src_folder):
             print(f"Source folder missing: {src_folder}")
             continue
 
-        files = [f for f in os.listdir(src_folder) if os.path.isfile(os.path.join(src_folder, f))]
-        random.shuffle(files)
+        files = sorted(
+            f
+            for f in os.listdir(src_folder)
+            if os.path.isfile(os.path.join(src_folder, f))
+        )
+        rng.shuffle(files)
 
         start = 0
         for split, count in split_counts.items():
