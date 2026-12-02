@@ -165,6 +165,12 @@ class FormUpAnalyzer {
     _lastPrediction = null;
   }
 
+  void resetSession() {
+    resetSequence();
+    _repetitions = 0;
+    _variant = DeadliftVariant.conventional;
+  }
+
   void close() => _interpreter.close();
 
   Map<PoseLandmarkType, _Point>? _landmarksFromPose(
