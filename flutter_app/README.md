@@ -1,9 +1,9 @@
 # FormUp para Android
 
-App Flutter para identificar deadlift em tempo real com a câmera do aparelho.
-A pose é detectada pelo Google ML Kit e a classificação temporal usa o GRU
-TensorFlow Lite incluído nos assets. A análise roda localmente; não há banco de
-dados, API ou envio/gravação do vídeo.
+App Flutter para analisar a execução de deadlift em um vídeo gravado com a câmera
+do aparelho. Depois da gravação, o Google ML Kit detecta poses em quadros do
+vídeo e o GRU TensorFlow Lite incluído nos assets classifica o movimento. A
+análise roda localmente; não há banco de dados, API ou envio do vídeo.
 
 ## Requisitos
 
@@ -18,14 +18,18 @@ flutter pub get
 flutter run
 ```
 
-Mantenha o corpo inteiro visível, de preferência em vista lateral. O app precisa
-de 25 quadros de pose para iniciar a classificação.
+Toque em **Gravar exercício**, execute o movimento e finalize a gravação. O app
+analisa o vídeo e exibe o resultado junto com a reprodução; mantenha o corpo
+inteiro visível, de preferência em vista lateral. O app precisa de 25 quadros
+de pose para iniciar a classificação.
 
 ## Dependências principais
 
-- `camera`: captura do fluxo de imagens Android.
-- `google_mlkit_pose_detection`: detecção de pose em tempo real no aparelho.
+- `camera`: captura do vídeo Android.
+- `google_mlkit_pose_detection`: detecção de pose no aparelho.
 - `tflite_flutter`: inferência do modelo GRU TensorFlow Lite.
+- `video_player`: reprodução da gravação no app.
+- `video_thumbnail`: extração de quadros para análise.
 
 Para recriar `assets/models/` a partir do modelo Python treinado, execute
 `python export_tflite_model.py` na raiz do repositório. A exportação valida os

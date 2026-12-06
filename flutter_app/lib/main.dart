@@ -1,13 +1,15 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
+import 'package:video_player/video_player.dart';
+import 'package:video_thumbnail/video_thumbnail.dart' as video_thumbnail;
 
 import 'formup_analyzer.dart';
-import 'yuv420_converter.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -44,16 +46,22 @@ class FormUpHomePage extends StatefulWidget {
 
 class _FormUpHomePageState extends State<FormUpHomePage> {
   CameraController? _camera;
+  VideoPlayerController? _videoPlayer;
+  XFile? _recordedVideo;
   PoseDetector? _poseDetector;
   FormUpAnalyzer? _analyzer;
   FormUpResult? _result;
   List<CameraDescription> _cameras = [];
   int _cameraIndex = 0;
   bool _loading = true;
-  bool _processingFrame = false;
+  bool _recordingVideo = false;
+  bool _analyzingRecording = false;
   bool _switchingCamera = false;
   bool _personDetected = false;
+  bool _analysisComplete = false;
+  int _analysisProgress = 0;
   String? _error;
+  String? _analysisError;
 
   @override
   void initState() {
@@ -66,7 +74,7 @@ class _FormUpHomePageState extends State<FormUpHomePage> {
       _analyzer ??= await FormUpAnalyzer.load();
       _poseDetector ??= PoseDetector(
         options: PoseDetectorOptions(
-          mode: PoseDetectionMode.stream,
+          mode: PoseDetectionMode.single,
           model: PoseDetectionModel.base,
         ),
       );
@@ -100,15 +108,19 @@ class _FormUpHomePageState extends State<FormUpHomePage> {
       description,
       ResolutionPreset.medium,
       enableAudio: false,
-      imageFormatGroup: ImageFormatGroup.yuv420,
     );
     _camera = controller;
     await controller.initialize();
-    await controller.startImageStream(_onCameraImage);
   }
 
   Future<void> _switchCamera() async {
-    if (_switchingCamera || _cameras.length < 2 || _camera == null) return;
+    if (_switchingCamera ||
+        _recordingVideo ||
+        _analyzingRecording ||
+        _cameras.length < 2 ||
+        _camera == null) {
+      return;
+    }
 
     setState(() {
       _switchingCamera = true;
@@ -117,11 +129,6 @@ class _FormUpHomePageState extends State<FormUpHomePage> {
     });
 
     try {
-      await _stopImageStream();
-      while (_processingFrame) {
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-      }
-
       final previousCamera = _camera;
       _camera = null;
       await previousCamera?.dispose();
@@ -152,99 +159,176 @@ class _FormUpHomePageState extends State<FormUpHomePage> {
     }
   }
 
-  Future<void> _onCameraImage(CameraImage image) async {
-    if (_switchingCamera ||
-        _processingFrame ||
-        _camera == null ||
-        _poseDetector == null) {
+  Future<void> _startRecording() async {
+    final camera = _camera;
+    if (_recordingVideo || _analyzingRecording || camera == null) {
       return;
     }
-    _processingFrame = true;
-    try {
-      final input = _toInputImage(image);
-      if (input == null) return;
-      final poses = await _poseDetector!.processImage(input);
-      if (!mounted) return;
-      if (poses.isEmpty) {
-        _analyzer!.resetSequence();
-        if (_personDetected || _result != null) {
-          setState(() {
-            _personDetected = false;
-            _result = null;
-          });
-        }
-        return;
-      }
 
-      final pose = poses.first;
-      final result = _analyzer!.addPose(
-        pose,
-        image.width.toDouble(),
-        image.height.toDouble(),
-      );
-      if (!_personDetected || result != null) {
-        setState(() {
-          _personDetected = true;
-          if (result != null) _result = result;
-        });
-      }
+    try {
+      await _clearRecording();
+      _analyzer!.resetSession();
+      await camera.startVideoRecording();
+      if (!mounted) return;
+      setState(() {
+        _recordingVideo = true;
+        _analysisComplete = false;
+        _analysisProgress = 0;
+        _personDetected = false;
+        _result = null;
+        _analysisError = null;
+      });
     } catch (error, stackTrace) {
       FlutterError.reportError(
         FlutterErrorDetails(
           exception: error,
           stack: stackTrace,
-          library: 'FormUp camera stream',
+          library: 'FormUp video recording',
         ),
       );
-      await _stopImageStream();
       if (mounted) {
         setState(() {
-          _error = 'Falha ao analisar a imagem da câmera: $error';
+          _analysisError = 'Não foi possível iniciar a gravação: $error';
         });
       }
-    } finally {
-      _processingFrame = false;
     }
   }
 
-  InputImage? _toInputImage(CameraImage image) {
-    final controller = _camera!;
-    if (Platform.isAndroid) {
-      final rotation = InputImageRotationValue.fromRawValue(
-        controller.description.sensorOrientation,
-      );
-      if (rotation == null || image.format.group != ImageFormatGroup.yuv420) {
-        return null;
-      }
-      return InputImage.fromBytes(
-        bytes: yuv420ToNv21(
-          width: image.width,
-          height: image.height,
-          planes: image.planes.map((plane) => plane.bytes).toList(),
-          bytesPerRow: image.planes.map((plane) => plane.bytesPerRow).toList(),
-          bytesPerPixel:
-              image.planes.map((plane) => plane.bytesPerPixel ?? 1).toList(),
-        ),
-        metadata: InputImageMetadata(
-          size: Size(image.width.toDouble(), image.height.toDouble()),
-          rotation: rotation,
-          format: InputImageFormat.nv21,
-          bytesPerRow: image.width,
-        ),
-      );
-    }
-    return null;
-  }
-
-  Future<void> _stopImageStream() async {
+  Future<void> _stopRecording() async {
     final camera = _camera;
-    if (camera != null && camera.value.isStreamingImages) {
-      await camera.stopImageStream();
+    if (!_recordingVideo || camera == null) return;
+
+    try {
+      final recording = await camera.stopVideoRecording();
+      if (!mounted) return;
+      setState(() {
+        _recordingVideo = false;
+        _recordedVideo = recording;
+        _analyzingRecording = true;
+        _analysisProgress = 0;
+        _analysisError = null;
+      });
+
+      final player = VideoPlayerController.file(File(recording.path));
+      _videoPlayer = player;
+      await player.initialize();
+      if (!mounted) return;
+      setState(() {});
+      await _analyzeRecording(recording.path, player.value.duration);
+    } catch (error, stackTrace) {
+      FlutterError.reportError(
+        FlutterErrorDetails(
+          exception: error,
+          stack: stackTrace,
+          library: 'FormUp recording analysis',
+        ),
+      );
+      if (mounted) {
+        setState(() {
+          _recordingVideo = false;
+          _analyzingRecording = false;
+          _analysisError = 'Não foi possível analisar a gravação: $error';
+        });
+      }
+    }
+  }
+
+  Future<void> _analyzeRecording(String videoPath, Duration duration) async {
+    final durationMs = duration.inMilliseconds;
+    if (durationMs <= 0) {
+      throw StateError('A gravação não contém quadros para analisar.');
+    }
+
+    _analyzer!.resetSession();
+    var personDetected = false;
+    FormUpResult? result;
+    const frameIntervalMs = 100;
+
+    for (var timeMs = 0; timeMs < durationMs; timeMs += frameIntervalMs) {
+      if (!mounted) return;
+      final framePath = await video_thumbnail.VideoThumbnail.thumbnailFile(
+        video: videoPath,
+        thumbnailPath: '$videoPath.frame-$timeMs.jpg',
+        imageFormat: video_thumbnail.ImageFormat.JPEG,
+        maxWidth: 640,
+        maxHeight: 480,
+        timeMs: timeMs,
+        quality: 85,
+      );
+      if (framePath == null) {
+        throw StateError('Não foi possível extrair um quadro do vídeo.');
+      }
+
+      final frameFile = File(framePath);
+      try {
+        if (!mounted) return;
+        final codec = await ui.instantiateImageCodec(
+          await frameFile.readAsBytes(),
+        );
+        try {
+          final frame = await codec.getNextFrame();
+          try {
+            final poses = await _poseDetector!.processImage(
+              InputImage.fromFilePath(framePath),
+            );
+            if (!mounted) return;
+            if (poses.isEmpty) {
+              _analyzer!.resetSequence();
+            } else {
+              personDetected = true;
+              result =
+                  _analyzer!.addPose(
+                    poses.first,
+                    frame.image.width.toDouble(),
+                    frame.image.height.toDouble(),
+                  ) ??
+                  result;
+            }
+          } finally {
+            frame.image.dispose();
+          }
+        } finally {
+          codec.dispose();
+        }
+      } finally {
+        if (await frameFile.exists()) await frameFile.delete();
+      }
+
+      final progress =
+          ((timeMs + frameIntervalMs) * 100 ~/ durationMs)
+              .clamp(0, 100)
+              .toInt();
+      if (progress > _analysisProgress && mounted) {
+        setState(() => _analysisProgress = progress);
+      }
+    }
+
+    if (mounted) {
+      setState(() {
+        _personDetected = personDetected;
+        _result = result;
+        _analysisComplete = true;
+        _analyzingRecording = false;
+        _analysisProgress = 100;
+      });
+    }
+  }
+
+  Future<void> _clearRecording() async {
+    final player = _videoPlayer;
+    _videoPlayer = null;
+    await player?.dispose();
+    final recording = _recordedVideo;
+    _recordedVideo = null;
+    if (recording != null) {
+      final file = File(recording.path);
+      if (await file.exists()) await file.delete();
     }
   }
 
   Future<void> _releaseResources() async {
-    await _stopImageStream();
+    await _videoPlayer?.dispose();
+    _videoPlayer = null;
     await _camera?.dispose();
     _camera = null;
     await _poseDetector?.close();
@@ -267,25 +351,47 @@ class _FormUpHomePageState extends State<FormUpHomePage> {
         child: ListView(
           padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
           children: [
-            const _Header(),
+            _Header(
+              recording: _recordingVideo,
+              analyzing: _analyzingRecording,
+              hasRecording: _recordedVideo != null,
+            ),
             const SizedBox(height: 22),
             _CameraPanel(
               camera: camera,
+              videoPlayer: _videoPlayer,
               loading: _loading,
               error: _error,
               onRetry: _initialize,
               onSwitchCamera: _switchCamera,
-              canSwitchCamera: _cameras.length > 1,
+              canSwitchCamera:
+                  _cameras.length > 1 &&
+                  !_recordingVideo &&
+                  !_analyzingRecording &&
+                  _recordedVideo == null,
               switchingCamera: _switchingCamera,
+            ),
+            const SizedBox(height: 18),
+            _RecordingControls(
+              recording: _recordingVideo,
+              analyzing: _analyzingRecording,
+              analysisProgress: _analysisProgress,
+              hasRecording: _recordedVideo != null,
+              onStartRecording: _startRecording,
+              onStopRecording: _stopRecording,
             ),
             const SizedBox(height: 18),
             _DetectionCard(
               result: _result,
               personDetected: _personDetected,
               loading: _loading,
+              recording: _recordingVideo,
+              analyzing: _analyzingRecording,
+              analysisComplete: _analysisComplete,
+              analysisError: _analysisError,
             ),
             const SizedBox(height: 14),
-            _DetailsCard(result: _result),
+            _DetailsCard(result: _result, analysisComplete: _analysisComplete),
             const SizedBox(height: 16),
             const Text(
               'Enquadramento recomendado',
@@ -299,7 +405,7 @@ class _FormUpHomePageState extends State<FormUpHomePage> {
             ),
             const SizedBox(height: 12),
             Text(
-              'Análise no aparelho · Vídeo não gravado',
+              'Análise no aparelho · Vídeo mantido neste dispositivo',
               textAlign: TextAlign.center,
               style: TextStyle(
                 color: Colors.white.withValues(alpha: 0.45),
@@ -314,7 +420,15 @@ class _FormUpHomePageState extends State<FormUpHomePage> {
 }
 
 class _Header extends StatelessWidget {
-  const _Header();
+  const _Header({
+    required this.recording,
+    required this.analyzing,
+    required this.hasRecording,
+  });
+
+  final bool recording;
+  final bool analyzing;
+  final bool hasRecording;
 
   @override
   Widget build(BuildContext context) => Row(
@@ -352,9 +466,22 @@ class _Header extends StatelessWidget {
           ],
         ),
       ),
-      const Icon(Icons.circle, color: Color(0xFFB4F266), size: 9),
+      Icon(
+        Icons.circle,
+        color: recording ? const Color(0xFFFF6B6B) : const Color(0xFFB4F266),
+        size: 9,
+      ),
       const SizedBox(width: 6),
-      const Text('AO VIVO', style: TextStyle(fontSize: 11)),
+      Text(
+        recording
+            ? 'GRAVANDO'
+            : analyzing
+            ? 'ANALISANDO'
+            : hasRecording
+            ? 'REPRODUÇÃO'
+            : 'PRONTO',
+        style: const TextStyle(fontSize: 11),
+      ),
     ],
   );
 }
@@ -362,6 +489,7 @@ class _Header extends StatelessWidget {
 class _CameraPanel extends StatelessWidget {
   const _CameraPanel({
     required this.camera,
+    required this.videoPlayer,
     required this.loading,
     required this.error,
     required this.onRetry,
@@ -371,6 +499,7 @@ class _CameraPanel extends StatelessWidget {
   });
 
   final CameraController? camera;
+  final VideoPlayerController? videoPlayer;
   final bool loading;
   final String? error;
   final Future<void> Function() onRetry;
@@ -381,14 +510,22 @@ class _CameraPanel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final ready = camera?.value.isInitialized ?? false;
+    final playerReady = videoPlayer?.value.isInitialized ?? false;
     return ClipRRect(
       borderRadius: BorderRadius.circular(24),
       child: AspectRatio(
-        aspectRatio: ready ? camera!.value.aspectRatio : 0.85,
+        aspectRatio:
+            playerReady
+                ? videoPlayer!.value.aspectRatio
+                : ready
+                ? camera!.value.aspectRatio
+                : 0.85,
         child: Stack(
           fit: StackFit.expand,
           children: [
-            if (ready)
+            if (playerReady)
+              _VideoPlayback(controller: videoPlayer!)
+            else if (ready)
               CameraPreview(camera!)
             else
               Container(
@@ -411,10 +548,15 @@ class _CameraPanel extends StatelessWidget {
               left: 14,
               child: _CameraTag(
                 icon: Icons.accessibility_new,
-                text: loading ? 'PREPARANDO' : 'CORPO INTEIRO',
+                text:
+                    playerReady
+                        ? 'SUA EXECUÇÃO'
+                        : loading
+                        ? 'PREPARANDO'
+                        : 'CÂMERA PRONTA',
               ),
             ),
-            if (canSwitchCamera && error == null)
+            if (canSwitchCamera && error == null && !playerReady)
               Positioned(
                 top: 10,
                 right: 10,
@@ -461,6 +603,116 @@ class _CameraPanel extends StatelessWidget {
   }
 }
 
+class _VideoPlayback extends StatelessWidget {
+  const _VideoPlayback({required this.controller});
+
+  final VideoPlayerController controller;
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    fit: StackFit.expand,
+    children: [
+      VideoPlayer(controller),
+      Align(
+        alignment: Alignment.bottomCenter,
+        child: ColoredBox(
+          color: Colors.black54,
+          child: Row(
+            children: [
+              ValueListenableBuilder<VideoPlayerValue>(
+                valueListenable: controller,
+                builder:
+                    (context, value, child) => IconButton(
+                      tooltip: value.isPlaying ? 'Pausar' : 'Reproduzir',
+                      onPressed: () async {
+                        if (value.isPlaying) {
+                          await controller.pause();
+                        } else {
+                          await controller.play();
+                        }
+                      },
+                      icon: Icon(
+                        value.isPlaying ? Icons.pause : Icons.play_arrow,
+                      ),
+                    ),
+              ),
+              Expanded(
+                child: VideoProgressIndicator(
+                  controller,
+                  allowScrubbing: true,
+                  colors: const VideoProgressColors(
+                    playedColor: Color(0xFFB4F266),
+                    bufferedColor: Colors.white38,
+                    backgroundColor: Colors.white24,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+            ],
+          ),
+        ),
+      ),
+    ],
+  );
+}
+
+class _RecordingControls extends StatelessWidget {
+  const _RecordingControls({
+    required this.recording,
+    required this.analyzing,
+    required this.analysisProgress,
+    required this.hasRecording,
+    required this.onStartRecording,
+    required this.onStopRecording,
+  });
+
+  final bool recording;
+  final bool analyzing;
+  final int analysisProgress;
+  final bool hasRecording;
+  final Future<void> Function() onStartRecording;
+  final Future<void> Function() onStopRecording;
+
+  @override
+  Widget build(BuildContext context) {
+    if (analyzing) {
+      return Column(
+        children: [
+          LinearProgressIndicator(
+            value: analysisProgress / 100,
+            color: const Color(0xFFB4F266),
+            backgroundColor: Colors.white12,
+          ),
+          const SizedBox(height: 8),
+          Text('Analisando vídeo... $analysisProgress%'),
+        ],
+      );
+    }
+
+    return SizedBox(
+      width: double.infinity,
+      child: FilledButton.icon(
+        onPressed:
+            () => unawaited(recording ? onStopRecording() : onStartRecording()),
+        icon: Icon(recording ? Icons.stop : Icons.fiber_manual_record),
+        label: Text(
+          recording
+              ? 'Finalizar gravação'
+              : hasRecording
+              ? 'Gravar novamente'
+              : 'Gravar exercício',
+        ),
+        style: FilledButton.styleFrom(
+          backgroundColor:
+              recording ? const Color(0xFFFF6B6B) : const Color(0xFFB4F266),
+          foregroundColor: const Color(0xFF101313),
+          padding: const EdgeInsets.symmetric(vertical: 15),
+        ),
+      ),
+    );
+  }
+}
+
 class _CameraTag extends StatelessWidget {
   const _CameraTag({required this.icon, required this.text});
 
@@ -495,18 +747,26 @@ class _DetectionCard extends StatelessWidget {
     required this.result,
     required this.personDetected,
     required this.loading,
+    required this.recording,
+    required this.analyzing,
+    required this.analysisComplete,
+    required this.analysisError,
   });
 
   final FormUpResult? result;
   final bool personDetected;
   final bool loading;
+  final bool recording;
+  final bool analyzing;
+  final bool analysisComplete;
+  final String? analysisError;
 
   @override
   Widget build(BuildContext context) {
     final positive = result?.isDeadlift ?? false;
     final uncertain = result?.label == 'uncertain';
     final accent =
-        positive
+        positive || (!analysisComplete && analysisError == null)
             ? const Color(0xFFB4F266)
             : uncertain
             ? const Color(0xFFFFC857)
@@ -514,10 +774,18 @@ class _DetectionCard extends StatelessWidget {
     final title =
         loading
             ? 'Carregando modelos'
+            : recording
+            ? 'Gravando seu exercício'
+            : analyzing
+            ? 'Analisando gravação...'
+            : analysisError != null
+            ? 'Não foi possível concluir'
+            : !analysisComplete
+            ? 'Pronto para começar'
             : !personDetected
-            ? 'Posicione-se diante da câmera'
+            ? 'Nenhuma pessoa identificada'
             : result == null
-            ? 'Analisando movimento...'
+            ? 'Movimento inconclusivo'
             : positive
             ? 'É um deadlift'
             : uncertain
@@ -545,7 +813,13 @@ class _DetectionCard extends StatelessWidget {
                   ? Icons.check_rounded
                   : uncertain
                   ? Icons.help_outline
-                  : Icons.close_rounded,
+                  : recording
+                  ? Icons.fiber_manual_record
+                  : analyzing
+                  ? Icons.hourglass_top
+                  : analysisComplete || analysisError != null
+                  ? Icons.close_rounded
+                  : Icons.fitness_center,
               color: accent,
               size: 28,
             ),
@@ -564,9 +838,14 @@ class _DetectionCard extends StatelessWidget {
                 ),
                 const SizedBox(height: 3),
                 Text(
-                  result == null
-                      ? 'Aguardando sequência de poses'
-                      : 'Confiança ${(result!.confidence * 100).round()}%',
+                  analysisError ??
+                      (result == null
+                          ? analyzing
+                              ? 'Aguarde a conclusão da análise'
+                              : analysisComplete
+                              ? 'Tente gravar com o corpo inteiro visível'
+                              : 'Grave um vídeo para receber a análise'
+                          : 'Confiança ${(result!.confidence * 100).round()}%'),
                   style: const TextStyle(color: Colors.white60, fontSize: 12),
                 ),
               ],
@@ -588,9 +867,10 @@ class _DetectionCard extends StatelessWidget {
 }
 
 class _DetailsCard extends StatelessWidget {
-  const _DetailsCard({required this.result});
+  const _DetailsCard({required this.result, required this.analysisComplete});
 
   final FormUpResult? result;
+  final bool analysisComplete;
 
   @override
   Widget build(BuildContext context) {
@@ -637,7 +917,9 @@ class _DetailsCard extends StatelessWidget {
                 child: Text(
                   isDeadlift
                       ? result!.feedback
-                      : 'O feedback de postura aparece durante o deadlift.',
+                      : analysisComplete
+                      ? 'Grave novamente mantendo o corpo inteiro visível.'
+                      : 'O feedback da execução aparecerá após a gravação.',
                   style: const TextStyle(fontSize: 12, color: Colors.white70),
                 ),
               ),
