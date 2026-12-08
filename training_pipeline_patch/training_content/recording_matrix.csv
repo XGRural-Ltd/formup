@@ -1,0 +1,10 @@
+category,scenario,primary_view,suggested_sets_per_subject,suggested_repetitions_per_set,notes
+deadlift,conventional,left_or_right_side,3,5-8,Vary load and cadence within safe supervised limits
+deadlift,sumo,left_or_right_side,3,5-8,Include different stance widths
+deadlift,romanian_deadlift,left_or_right_side,3,5-8,Keep label distinct in metadata even when classifier is binary
+negative,squat,left_or_right_side,2,5-8,Important hard negative because hip and knee patterns overlap
+negative,bent_over_row,left_or_right_side,2,5-8,Important hard negative because torso inclination overlaps
+negative,picking_up_object,left_or_right_side,2,3-6,Daily-life movement resembling a partial deadlift
+negative,setup_without_rep,left_or_right_side,2,3-6,Includes approach grip and aborted attempts
+negative,standing_walking_sitting,multiple,2,10-20_seconds,No-exercise baseline
+capture_failure,partial_body_occlusion,multiple,2,10-20_seconds,Used to validate rejection rather than classifier quality

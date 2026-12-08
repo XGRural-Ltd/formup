@@ -5,9 +5,4 @@ numpy==1.26.4
 pandas==2.3.2
 joblib==1.5.1
 opencv-contrib-python==4.11.0.86
-kagglehub==0.3.12
-tqdm
-scipy
-imbalanced-learn
-lightgbm
-pytest
+tqdm==4.67.1

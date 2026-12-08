@@ -1,0 +1,25 @@
+{
+  "train_csv": "C:\\Users\\Administrator\\Desktop\\Mundo2\\New\\formup\\training_pipeline_patch\\dataset\\angles\\angles_train.csv",
+  "validation_csv": "C:\\Users\\Administrator\\Desktop\\Mundo2\\New\\formup\\training_pipeline_patch\\dataset\\angles\\angles_val.csv",
+  "test_csv": "C:\\Users\\Administrator\\Desktop\\Mundo2\\New\\formup\\training_pipeline_patch\\dataset\\angles\\angles_test.csv",
+  "output_dir": "C:\\Users\\Administrator\\Desktop\\Mundo2\\New\\formup\\training_pipeline_patch\\artifacts\\formup_candidate",
+  "class_mode": "binary",
+  "models": [
+    "gru",
+    "cnn1d",
+    "tcn"
+  ],
+  "sequence_length": 25,
+  "sequence_stride": 12,
+  "sample_fps": 6.0,
+  "prediction_stride_frames": 3,
+  "epochs": 100,
+  "batch_size": 32,
+  "seed": 42,
+  "early_stopping_patience": 10,
+  "reduce_lr_patience": 4,
+  "minimum_landmark_likelihood": 0.35,
+  "allow_missing_subject_id": false,
+  "generic_confidence_threshold": 0.7,
+  "require_tflite_builtin_conversion": true
+}

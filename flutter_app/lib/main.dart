@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:camera/camera.dart';
@@ -9,7 +10,11 @@ import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 import 'package:video_player/video_player.dart';
 import 'package:video_thumbnail/video_thumbnail.dart' as video_thumbnail;
 
+import 'deadlift_motion_tracker.dart';
+import 'feature_flags.dart';
 import 'formup_analyzer.dart';
+import 'pose_features.dart';
+import 'pose_overlay.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -44,21 +49,33 @@ class FormUpHomePage extends StatefulWidget {
   State<FormUpHomePage> createState() => _FormUpHomePageState();
 }
 
-class _FormUpHomePageState extends State<FormUpHomePage> {
+class _FormUpHomePageState extends State<FormUpHomePage>
+    with WidgetsBindingObserver {
   CameraController? _camera;
   VideoPlayerController? _videoPlayer;
   XFile? _recordedVideo;
   PoseDetector? _poseDetector;
   FormUpAnalyzer? _analyzer;
   FormUpResult? _result;
+  List<PoseFrameSnapshot> _analysisFrames = const [];
   List<CameraDescription> _cameras = [];
   int _cameraIndex = 0;
+  int _analysisRunId = 0;
+  Timer? _recordingLimitTimer;
+  bool _initializing = false;
   bool _loading = true;
   bool _recordingVideo = false;
+  bool _stoppingRecording = false;
   bool _analyzingRecording = false;
   bool _switchingCamera = false;
   bool _personDetected = false;
   bool _analysisComplete = false;
+  bool _trainingMode =
+      FormUpFeatureFlags.enableTrainingMode &&
+      FormUpFeatureFlags.defaultTrainingMode;
+  bool _showPoseOverlay = FormUpFeatureFlags.enablePoseOverlay;
+  bool _showJointAngles = FormUpFeatureFlags.enableAngleOverlay;
+  bool _showTechnicalDetails = FormUpFeatureFlags.enableTechnicalMetrics;
   int _analysisProgress = 0;
   String? _error;
   String? _analysisError;
@@ -66,10 +83,86 @@ class _FormUpHomePageState extends State<FormUpHomePage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     unawaited(_initialize());
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    unawaited(_handleLifecycleState(state));
+  }
+
+  Future<void> _handleLifecycleState(AppLifecycleState state) async {
+    if (state == AppLifecycleState.resumed) {
+      if (_camera == null &&
+          !_analyzingRecording &&
+          _recordedVideo == null &&
+          _cameras.isNotEmpty) {
+        if (mounted) {
+          setState(() {
+            _loading = true;
+            _error = null;
+          });
+        }
+        try {
+          await _openCamera(_cameras[_cameraIndex]);
+          if (mounted) setState(() => _loading = false);
+        } catch (error) {
+          if (mounted) {
+            setState(() {
+              _loading = false;
+              _error = 'Não foi possível retomar a câmera: $error';
+            });
+          }
+        }
+      }
+      return;
+    }
+
+    if (state != AppLifecycleState.inactive &&
+        state != AppLifecycleState.paused &&
+        state != AppLifecycleState.detached) {
+      return;
+    }
+
+    await _videoPlayer?.pause();
+    _recordingLimitTimer?.cancel();
+    _recordingLimitTimer = null;
+    if (state == AppLifecycleState.detached) {
+      await _videoPlayer?.dispose();
+      _videoPlayer = null;
+      await _deleteRecordedVideoFile();
+    }
+    final camera = _camera;
+    _camera = null;
+    if (_recordingVideo && camera != null) {
+      try {
+        final interrupted = await camera.stopVideoRecording();
+        final partialFile = File(interrupted.path);
+        if (await partialFile.exists()) await partialFile.delete();
+      } catch (_) {
+        // The platform may already have stopped the camera session.
+      }
+      if (mounted) {
+        setState(() {
+          _recordingVideo = false;
+          _analysisError =
+              'A gravação foi interrompida porque o aplicativo saiu do primeiro plano.';
+        });
+      }
+    }
+    await camera?.dispose();
+  }
+
   Future<void> _initialize() async {
+    if (_initializing) return;
+    _initializing = true;
+    if (mounted) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
     try {
       _analyzer ??= await FormUpAnalyzer.load();
       _poseDetector ??= PoseDetector(
@@ -78,28 +171,41 @@ class _FormUpHomePageState extends State<FormUpHomePage> {
           model: PoseDetectionModel.base,
         ),
       );
-      _cameras = await availableCameras();
       if (_cameras.isEmpty) {
-        throw StateError('Nenhuma câmera foi encontrada neste aparelho.');
+        _cameras = await availableCameras();
+        if (_cameras.isEmpty) {
+          throw StateError('Nenhuma câmera foi encontrada neste aparelho.');
+        }
+        _cameraIndex = _cameras.indexWhere(
+          (description) =>
+              description.lensDirection == CameraLensDirection.back,
+        );
+        if (_cameraIndex < 0) _cameraIndex = 0;
       }
-      _cameraIndex = _cameras.indexWhere(
-        (description) => description.lensDirection == CameraLensDirection.back,
-      );
-      if (_cameraIndex < 0) _cameraIndex = 0;
-      await _openCamera(_cameras[_cameraIndex]);
+      if (_camera == null) await _openCamera(_cameras[_cameraIndex]);
       if (!mounted) return;
       setState(() {
         _loading = false;
         _error = null;
       });
-    } catch (error) {
-      await _releaseResources();
+    } catch (error, stackTrace) {
+      FlutterError.reportError(
+        FlutterErrorDetails(
+          exception: error,
+          stack: stackTrace,
+          library: 'FormUp initialization',
+        ),
+      );
+      await _camera?.dispose();
+      _camera = null;
       if (mounted) {
         setState(() {
           _loading = false;
           _error = 'Não foi possível iniciar a câmera ou os modelos: $error';
         });
       }
+    } finally {
+      _initializing = false;
     }
   }
 
@@ -109,8 +215,13 @@ class _FormUpHomePageState extends State<FormUpHomePage> {
       ResolutionPreset.medium,
       enableAudio: false,
     );
-    _camera = controller;
-    await controller.initialize();
+    try {
+      await controller.initialize();
+      _camera = controller;
+    } catch (_) {
+      await controller.dispose();
+      rethrow;
+    }
   }
 
   Future<void> _switchCamera() async {
@@ -160,22 +271,39 @@ class _FormUpHomePageState extends State<FormUpHomePage> {
   }
 
   Future<void> _startRecording() async {
-    final camera = _camera;
-    if (_recordingVideo || _analyzingRecording || camera == null) {
-      return;
-    }
+    if (_recordingVideo || _analyzingRecording) return;
 
     try {
       await _clearRecording();
+      if (_camera == null || !(_camera?.value.isInitialized ?? false)) {
+        if (_cameras.isEmpty) {
+          _cameras = await availableCameras();
+        }
+        if (_cameras.isEmpty) {
+          throw StateError('Nenhuma câmera foi encontrada neste aparelho.');
+        }
+        if (mounted) setState(() => _loading = true);
+        await _openCamera(_cameras[_cameraIndex]);
+      }
+      final camera = _camera!;
       _analyzer!.resetSession();
       await camera.startVideoRecording();
+      _recordingLimitTimer?.cancel();
+      if (FormUpFeatureFlags.maximumRecordingSeconds > 0) {
+        _recordingLimitTimer = Timer(
+          Duration(seconds: FormUpFeatureFlags.maximumRecordingSeconds),
+          () => unawaited(_stopRecording()),
+        );
+      }
       if (!mounted) return;
       setState(() {
+        _loading = false;
         _recordingVideo = true;
         _analysisComplete = false;
         _analysisProgress = 0;
         _personDetected = false;
         _result = null;
+        _analysisFrames = const [];
         _analysisError = null;
       });
     } catch (error, stackTrace) {
@@ -196,8 +324,11 @@ class _FormUpHomePageState extends State<FormUpHomePage> {
 
   Future<void> _stopRecording() async {
     final camera = _camera;
-    if (!_recordingVideo || camera == null) return;
+    if (!_recordingVideo || _stoppingRecording || camera == null) return;
 
+    _stoppingRecording = true;
+    _recordingLimitTimer?.cancel();
+    _recordingLimitTimer = null;
     try {
       final recording = await camera.stopVideoRecording();
       if (!mounted) return;
@@ -230,6 +361,8 @@ class _FormUpHomePageState extends State<FormUpHomePage> {
           _analysisError = 'Não foi possível analisar a gravação: $error';
         });
       }
+    } finally {
+      _stoppingRecording = false;
     }
   }
 
@@ -239,13 +372,23 @@ class _FormUpHomePageState extends State<FormUpHomePage> {
       throw StateError('A gravação não contém quadros para analisar.');
     }
 
-    _analyzer!.resetSession();
+    final analyzer = _analyzer!;
+    final detector = _poseDetector!;
+    final runId = ++_analysisRunId;
+    analyzer.resetSession();
     var personDetected = false;
-    FormUpResult? result;
-    const frameIntervalMs = 100;
+    final snapshots = <PoseFrameSnapshot>[];
+    final collectTrainingFrames =
+        _trainingMode &&
+        FormUpFeatureFlags.enableTrainingMode &&
+        FormUpFeatureFlags.enablePoseOverlay;
+    final frameIntervalMs = math.max(
+      1,
+      (analyzer.sampleInterval.inMicroseconds / 1000).ceil(),
+    );
 
     for (var timeMs = 0; timeMs < durationMs; timeMs += frameIntervalMs) {
-      if (!mounted) return;
+      if (!mounted || runId != _analysisRunId) return;
       final framePath = await video_thumbnail.VideoThumbnail.thumbnailFile(
         video: videoPath,
         thumbnailPath: '$videoPath.frame-$timeMs.jpg',
@@ -260,29 +403,34 @@ class _FormUpHomePageState extends State<FormUpHomePage> {
       }
 
       final frameFile = File(framePath);
+      final timestamp = Duration(milliseconds: timeMs);
       try {
-        if (!mounted) return;
+        if (!mounted || runId != _analysisRunId) return;
         final codec = await ui.instantiateImageCodec(
           await frameFile.readAsBytes(),
         );
         try {
           final frame = await codec.getNextFrame();
           try {
-            final poses = await _poseDetector!.processImage(
+            final poses = await detector.processImage(
               InputImage.fromFilePath(framePath),
             );
-            if (!mounted) return;
+            if (!mounted || runId != _analysisRunId) return;
             if (poses.isEmpty) {
-              _analyzer!.resetSequence();
+              analyzer.registerPoseGap(timestamp);
             } else {
-              personDetected = true;
-              result =
-                  _analyzer!.addPose(
-                    poses.first,
-                    frame.image.width.toDouble(),
-                    frame.image.height.toDouble(),
-                  ) ??
-                  result;
+              final frameAnalysis = analyzer.addPose(
+                poses.first,
+                frame.image.width.toDouble(),
+                frame.image.height.toDouble(),
+                timestamp: timestamp,
+              );
+              if (frameAnalysis != null) {
+                personDetected = true;
+                if (collectTrainingFrames) {
+                  snapshots.add(frameAnalysis.snapshot);
+                }
+              }
             }
           } finally {
             frame.image.dispose();
@@ -303,10 +451,12 @@ class _FormUpHomePageState extends State<FormUpHomePage> {
       }
     }
 
-    if (mounted) {
+    final result = analyzer.finishSession();
+    if (mounted && runId == _analysisRunId) {
       setState(() {
         _personDetected = personDetected;
         _result = result;
+        _analysisFrames = List.unmodifiable(snapshots);
         _analysisComplete = true;
         _analyzingRecording = false;
         _analysisProgress = 100;
@@ -315,20 +465,33 @@ class _FormUpHomePageState extends State<FormUpHomePage> {
   }
 
   Future<void> _clearRecording() async {
+    _recordingLimitTimer?.cancel();
+    _recordingLimitTimer = null;
+    _analysisRunId++;
     final player = _videoPlayer;
     _videoPlayer = null;
     await player?.dispose();
+    await _deleteRecordedVideoFile();
+    _analysisFrames = const [];
+    _result = null;
+    _analysisComplete = false;
+  }
+
+  Future<void> _deleteRecordedVideoFile() async {
     final recording = _recordedVideo;
     _recordedVideo = null;
-    if (recording != null) {
-      final file = File(recording.path);
-      if (await file.exists()) await file.delete();
-    }
+    if (recording == null) return;
+    final file = File(recording.path);
+    if (await file.exists()) await file.delete();
   }
 
   Future<void> _releaseResources() async {
+    _recordingLimitTimer?.cancel();
+    _recordingLimitTimer = null;
+    _analysisRunId++;
     await _videoPlayer?.dispose();
     _videoPlayer = null;
+    await _deleteRecordedVideoFile();
     await _camera?.dispose();
     _camera = null;
     await _poseDetector?.close();
@@ -337,8 +500,66 @@ class _FormUpHomePageState extends State<FormUpHomePage> {
     _analyzer = null;
   }
 
+  Future<void> _showTrainingSettings() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder:
+          (context) => StatefulBuilder(
+            builder:
+                (context, setModalState) => SafeArea(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 20),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const ListTile(
+                          title: Text('Visualização de treinamento'),
+                          subtitle: Text(
+                            'Esses itens aparecem somente no replay e podem ser desativados a qualquer momento.',
+                          ),
+                        ),
+                        if (FormUpFeatureFlags.enablePoseOverlay)
+                          SwitchListTile(
+                            title: const Text('Mostrar esqueleto corporal'),
+                            value: _showPoseOverlay,
+                            onChanged: (value) {
+                              setState(() => _showPoseOverlay = value);
+                              setModalState(() {});
+                            },
+                          ),
+                        if (FormUpFeatureFlags.enableAngleOverlay)
+                          SwitchListTile(
+                            title: const Text('Mostrar ângulos articulares'),
+                            value: _showJointAngles,
+                            onChanged:
+                                _showPoseOverlay
+                                    ? (value) {
+                                      setState(() => _showJointAngles = value);
+                                      setModalState(() {});
+                                    }
+                                    : null,
+                          ),
+                        if (FormUpFeatureFlags.enableTechnicalMetrics)
+                          SwitchListTile(
+                            title: const Text('Mostrar métricas técnicas'),
+                            value: _showTechnicalDetails,
+                            onChanged: (value) {
+                              setState(() => _showTechnicalDetails = value);
+                              setModalState(() {});
+                            },
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+          ),
+    );
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     unawaited(_releaseResources());
     super.dispose();
   }
@@ -356,10 +577,35 @@ class _FormUpHomePageState extends State<FormUpHomePage> {
               analyzing: _analyzingRecording,
               hasRecording: _recordedVideo != null,
             ),
-            const SizedBox(height: 22),
+            const SizedBox(height: 16),
+            if (FormUpFeatureFlags.enableTrainingMode) ...[
+              _ExperienceModeCard(
+                trainingMode: _trainingMode,
+                enabled: !_recordingVideo && !_analyzingRecording,
+                onChanged: (value) => setState(() => _trainingMode = value),
+                onSettings:
+                    _trainingMode &&
+                            !_recordingVideo &&
+                            !_analyzingRecording
+                        ? () => unawaited(_showTrainingSettings())
+                        : null,
+              ),
+              const SizedBox(height: 18),
+            ],
             _CameraPanel(
               camera: camera,
               videoPlayer: _videoPlayer,
+              analysisFrames: _analysisFrames,
+              showPoseOverlay:
+                  _trainingMode &&
+                  FormUpFeatureFlags.enablePoseOverlay &&
+                  _showPoseOverlay,
+              showJointAngles:
+                  _trainingMode &&
+                  FormUpFeatureFlags.enablePoseOverlay &&
+                  FormUpFeatureFlags.enableAngleOverlay &&
+                  _showPoseOverlay &&
+                  _showJointAngles,
               loading: _loading,
               error: _error,
               onRetry: _initialize,
@@ -391,7 +637,14 @@ class _FormUpHomePageState extends State<FormUpHomePage> {
               analysisError: _analysisError,
             ),
             const SizedBox(height: 14),
-            _DetailsCard(result: _result, analysisComplete: _analysisComplete),
+            _DetailsCard(
+              result: _result,
+              analysisComplete: _analysisComplete,
+              showTechnicalDetails:
+                  _trainingMode &&
+                  FormUpFeatureFlags.enableTechnicalMetrics &&
+                  _showTechnicalDetails,
+            ),
             const SizedBox(height: 16),
             const Text(
               'Enquadramento recomendado',
@@ -400,12 +653,13 @@ class _FormUpHomePageState extends State<FormUpHomePage> {
             const SizedBox(height: 6),
             Text(
               'Apoie o celular, mantenha o corpo inteiro visível e use uma '
-              'visão lateral para melhorar a leitura da postura.',
+              'visão lateral. Você não precisa acompanhar a tela durante a série; '
+              'o modo treinamento adiciona os detalhes somente no replay.',
               style: TextStyle(color: Colors.white.withValues(alpha: 0.65)),
             ),
             const SizedBox(height: 12),
             Text(
-              'Análise no aparelho · Vídeo mantido neste dispositivo',
+              'Análise no aparelho · Vídeo temporário mantido neste dispositivo',
               textAlign: TextAlign.center,
               style: TextStyle(
                 color: Colors.white.withValues(alpha: 0.45),
@@ -486,10 +740,68 @@ class _Header extends StatelessWidget {
   );
 }
 
+class _ExperienceModeCard extends StatelessWidget {
+  const _ExperienceModeCard({
+    required this.trainingMode,
+    required this.enabled,
+    required this.onChanged,
+    required this.onSettings,
+  });
+
+  final bool trainingMode;
+  final bool enabled;
+  final ValueChanged<bool> onChanged;
+  final VoidCallback? onSettings;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.all(12),
+    decoration: BoxDecoration(
+      color: const Color(0xFF1B2020),
+      borderRadius: BorderRadius.circular(18),
+    ),
+    child: Row(
+      children: [
+        Expanded(
+          child: SegmentedButton<bool>(
+            showSelectedIcon: false,
+            segments: const [
+              ButtonSegment<bool>(
+                value: false,
+                icon: Icon(Icons.self_improvement, size: 17),
+                label: Text('Execução'),
+              ),
+              ButtonSegment<bool>(
+                value: true,
+                icon: Icon(Icons.school_outlined, size: 17),
+                label: Text('Treinamento'),
+              ),
+            ],
+            selected: {trainingMode},
+            onSelectionChanged:
+                enabled ? (selection) => onChanged(selection.first) : null,
+          ),
+        ),
+        if (trainingMode) ...[
+          const SizedBox(width: 8),
+          IconButton.filledTonal(
+            tooltip: 'Configurar visualização',
+            onPressed: onSettings,
+            icon: const Icon(Icons.tune),
+          ),
+        ],
+      ],
+    ),
+  );
+}
+
 class _CameraPanel extends StatelessWidget {
   const _CameraPanel({
     required this.camera,
     required this.videoPlayer,
+    required this.analysisFrames,
+    required this.showPoseOverlay,
+    required this.showJointAngles,
     required this.loading,
     required this.error,
     required this.onRetry,
@@ -500,6 +812,9 @@ class _CameraPanel extends StatelessWidget {
 
   final CameraController? camera;
   final VideoPlayerController? videoPlayer;
+  final List<PoseFrameSnapshot> analysisFrames;
+  final bool showPoseOverlay;
+  final bool showJointAngles;
   final bool loading;
   final String? error;
   final Future<void> Function() onRetry;
@@ -524,7 +839,12 @@ class _CameraPanel extends StatelessWidget {
           fit: StackFit.expand,
           children: [
             if (playerReady)
-              _VideoPlayback(controller: videoPlayer!)
+              _VideoPlayback(
+                controller: videoPlayer!,
+                analysisFrames: analysisFrames,
+                showPoseOverlay: showPoseOverlay,
+                showJointAngles: showJointAngles,
+              )
             else if (ready)
               CameraPreview(camera!)
             else
@@ -549,7 +869,9 @@ class _CameraPanel extends StatelessWidget {
               child: _CameraTag(
                 icon: Icons.accessibility_new,
                 text:
-                    playerReady
+                    playerReady && showPoseOverlay
+                        ? 'REPLAY COM ANÁLISE'
+                        : playerReady
                         ? 'SUA EXECUÇÃO'
                         : loading
                         ? 'PREPARANDO'
@@ -604,15 +926,29 @@ class _CameraPanel extends StatelessWidget {
 }
 
 class _VideoPlayback extends StatelessWidget {
-  const _VideoPlayback({required this.controller});
+  const _VideoPlayback({
+    required this.controller,
+    required this.analysisFrames,
+    required this.showPoseOverlay,
+    required this.showJointAngles,
+  });
 
   final VideoPlayerController controller;
+  final List<PoseFrameSnapshot> analysisFrames;
+  final bool showPoseOverlay;
+  final bool showJointAngles;
 
   @override
   Widget build(BuildContext context) => Stack(
     fit: StackFit.expand,
     children: [
       VideoPlayer(controller),
+      if (showPoseOverlay)
+        PoseReplayOverlay(
+          controller: controller,
+          frames: analysisFrames,
+          showAngles: showJointAngles,
+        ),
       Align(
         alignment: Alignment.bottomCenter,
         child: ColoredBox(
@@ -764,7 +1100,7 @@ class _DetectionCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final positive = result?.isDeadlift ?? false;
-    final uncertain = result?.label == 'uncertain';
+    final uncertain = result?.isUncertain ?? false;
     final accent =
         positive || (!analysisComplete && analysisError == null)
             ? const Color(0xFFB4F266)
@@ -785,12 +1121,12 @@ class _DetectionCard extends StatelessWidget {
             : !personDetected
             ? 'Nenhuma pessoa identificada'
             : result == null
-            ? 'Movimento inconclusivo'
+            ? 'Vídeo curto ou movimento inconclusivo'
             : positive
-            ? 'É um deadlift'
+            ? 'Deadlift identificado'
             : uncertain
             ? 'Movimento inconclusivo'
-            : 'Não é um deadlift';
+            : 'O movimento principal não foi deadlift';
 
     return Container(
       padding: const EdgeInsets.all(18),
@@ -843,9 +1179,9 @@ class _DetectionCard extends StatelessWidget {
                           ? analyzing
                               ? 'Aguarde a conclusão da análise'
                               : analysisComplete
-                              ? 'Tente gravar com o corpo inteiro visível'
+                              ? 'Grave pelo menos 5 segundos com o corpo inteiro visível'
                               : 'Grave um vídeo para receber a análise'
-                          : 'Confiança ${(result!.confidence * 100).round()}%'),
+                          : 'Confiança agregada ${(result!.confidence * 100).round()}%'),
                   style: const TextStyle(color: Colors.white60, fontSize: 12),
                 ),
               ],
@@ -867,10 +1203,15 @@ class _DetectionCard extends StatelessWidget {
 }
 
 class _DetailsCard extends StatelessWidget {
-  const _DetailsCard({required this.result, required this.analysisComplete});
+  const _DetailsCard({
+    required this.result,
+    required this.analysisComplete,
+    required this.showTechnicalDetails,
+  });
 
   final FormUpResult? result;
   final bool analysisComplete;
+  final bool showTechnicalDetails;
 
   @override
   Widget build(BuildContext context) {
@@ -900,10 +1241,33 @@ class _DetailsCard extends StatelessWidget {
               ),
             ],
           ),
+          if (showTechnicalDetails && result != null) ...[
+            const SizedBox(height: 14),
+            Container(height: 1, color: Colors.white10),
+            const SizedBox(height: 13),
+            Row(
+              children: [
+                Expanded(
+                  child: _Metric(
+                    label: 'EVIDÊNCIA DEADLIFT',
+                    value: '${(result!.deadliftEvidence * 100).round()}%',
+                  ),
+                ),
+                Container(width: 1, height: 42, color: Colors.white12),
+                Expanded(
+                  child: _Metric(
+                    label: 'INFERÊNCIA MÉDIA',
+                    value: '${result!.averageInferenceMs.toStringAsFixed(1)} ms',
+                  ),
+                ),
+              ],
+            ),
+          ],
           const SizedBox(height: 14),
           Container(height: 1, color: Colors.white10),
           const SizedBox(height: 13),
           Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Icon(
                 isDeadlift
@@ -918,13 +1282,23 @@ class _DetailsCard extends StatelessWidget {
                   isDeadlift
                       ? result!.feedback
                       : analysisComplete
-                      ? 'Grave novamente mantendo o corpo inteiro visível.'
+                      ? 'Grave novamente mantendo o corpo inteiro visível e usando visão lateral.'
                       : 'O feedback da execução aparecerá após a gravação.',
                   style: const TextStyle(fontSize: 12, color: Colors.white70),
                 ),
               ),
             ],
           ),
+          if (showTechnicalDetails) ...[
+            const SizedBox(height: 10),
+            Text(
+              'A análise 2D não confirma neutralidade da coluna nem substitui avaliação profissional.',
+              style: TextStyle(
+                color: Colors.white.withValues(alpha: 0.48),
+                fontSize: 10,
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -942,15 +1316,17 @@ class _Metric extends StatelessWidget {
     children: [
       Text(
         label,
+        textAlign: TextAlign.center,
         style: const TextStyle(
           fontSize: 9,
-          letterSpacing: 1.3,
+          letterSpacing: 1.1,
           color: Colors.white54,
         ),
       ),
       const SizedBox(height: 5),
       Text(
         value,
+        textAlign: TextAlign.center,
         style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 17),
       ),
     ],

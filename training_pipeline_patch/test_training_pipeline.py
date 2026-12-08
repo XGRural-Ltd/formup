@@ -7,11 +7,12 @@ from training_pipeline import (
     create_sequences,
     load_feature_split,
     normalize_model_label,
+    validate_group_splits,
     validate_video_splits,
 )
 
 
-def _feature_frames(video_id, label, frame_indices):
+def _feature_frames(video_id, label, frame_indices, subject_id=None):
     rows = []
     for frame_index in frame_indices:
         row = {name: float(frame_index) for name in FEATURE_NAMES}
@@ -20,6 +21,8 @@ def _feature_frames(video_id, label, frame_indices):
             video_id=video_id,
             label=label,
         )
+        if subject_id is not None:
+            row["subject_id"] = subject_id
         rows.append(row)
     return rows
 
@@ -45,6 +48,18 @@ def test_video_cannot_be_shared_between_splits():
     with pytest.raises(ValueError, match="Video leakage"):
         validate_video_splits({"train": train, "validation": validation})
 
+
+
+def test_subject_cannot_be_shared_between_splits():
+    train = pd.DataFrame(
+        _feature_frames("deadlift/one.mp4", "deadlift", [0], "person-01")
+    )
+    validation = pd.DataFrame(
+        _feature_frames("deadlift/two.mp4", "deadlift", [0], "person-01")
+    )
+
+    with pytest.raises(ValueError, match="Subject leakage"):
+        validate_group_splits({"train": train, "validation": validation})
 
 def test_feature_engineering_preserves_temporal_order(tmp_path):
     rows = []

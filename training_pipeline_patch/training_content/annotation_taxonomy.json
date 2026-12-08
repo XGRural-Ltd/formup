@@ -1,0 +1,37 @@
+{
+  "label": {
+    "description": "Activity label used by the classifier.",
+    "recommended_binary_positive": ["deadlift"],
+    "recommended_negative_examples": [
+      "Standing Still",
+      "Walking",
+      "squat",
+      "bench press",
+      "bent-over row",
+      "picking up an object",
+      "setup without repetition",
+      "partial person or no person"
+    ]
+  },
+  "form_label": {
+    "description": "Expert annotation for future form-assessment models. It is not consumed by the current activity classifier.",
+    "values": {
+      "reference": "Execution accepted by the reviewing professional.",
+      "review_needed": "Execution contains a professionally annotated point for review.",
+      "not_assessed": "No technical-quality judgment was made."
+    }
+  },
+  "camera_view": {
+    "preferred": ["left_side", "right_side"],
+    "secondary": ["front_oblique", "rear_oblique", "front"],
+    "note": "Use side views as the primary MVP view and keep view labels explicit."
+  },
+  "privacy": {
+    "requirements": [
+      "Obtain informed consent for recording and model training.",
+      "Use pseudonymous subject_id values.",
+      "Keep identity data outside the ML dataset.",
+      "Define retention and deletion procedures before collection."
+    ]
+  }
+}

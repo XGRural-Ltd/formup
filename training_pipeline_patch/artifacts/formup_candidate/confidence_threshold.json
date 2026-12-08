@@ -1,0 +1,4 @@
+{
+  "confidence_threshold": 0.7,
+  "deadlift_probability_threshold": 0.45
+}
